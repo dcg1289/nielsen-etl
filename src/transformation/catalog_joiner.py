@@ -8,6 +8,7 @@ from pathlib import Path
 
 import duckdb
 
+from src.ddm_folders import iter_category_folders
 from src.transformation.period_subset import (
     DEFAULT_INPUT_FILE as SUBSET_SOURCE_FILE,
     catalog_output_file,
@@ -476,6 +477,8 @@ def catalog_join_categories(
     output_file: str | None = None,
     period_offset: int = 5800,
     hierarchy_level_names: list[str] | None = None,
+    *,
+    latest_folder_only: bool = True,
 ) -> None:
     processed_folders = 0
 
@@ -492,23 +495,26 @@ def catalog_join_categories(
         print(f"CATEGORIA: {categoria} ({'ST' if is_st else 'RT'})")
         print(f"{'=' * 50}")
 
-        for folder in sorted(categoria_path.iterdir()):
-            if folder.is_dir():
-                try:
-                    result = catalog_join_folder(
-                        folder,
-                        catalog_path,
-                        is_st=is_st,
-                        category=categoria,
-                        input_file=input_file,
-                        output_file=output_file,
-                        period_offset=period_offset,
-                        hierarchy_level_names=hierarchy_level_names,
-                    )
-                except (FileNotFoundError, ValueError) as exc:
-                    print(f"  [ERROR] {folder}: {exc}")
-                    continue
-                if result is not None:
-                    processed_folders += 1
+        folders = list(iter_category_folders(categoria_path, latest_only=latest_folder_only))
+        if latest_folder_only and folders:
+            print(f"Carpeta de entrega (mas reciente): {folders[0].name}")
+
+        for folder in folders:
+            try:
+                result = catalog_join_folder(
+                    folder,
+                    catalog_path,
+                    is_st=is_st,
+                    category=categoria,
+                    input_file=input_file,
+                    output_file=output_file,
+                    period_offset=period_offset,
+                    hierarchy_level_names=hierarchy_level_names,
+                )
+            except (FileNotFoundError, ValueError) as exc:
+                print(f"  [ERROR] {folder}: {exc}")
+                continue
+            if result is not None:
+                processed_folders += 1
 
     print(f"\nCatalogos aplicados. Carpetas procesadas: {processed_folders}")

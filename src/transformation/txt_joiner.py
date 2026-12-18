@@ -6,6 +6,7 @@ from pathlib import Path
 
 import duckdb
 
+from src.ddm_folders import iter_category_folders
 from src.ingestion.gz_extractor import RENAME_RULES
 
 FACT_FILE = RENAME_RULES["aggregated_data"]
@@ -77,6 +78,8 @@ def join_categories(
     base_path: Path,
     categories: list[str],
     output_file: str = DEFAULT_OUTPUT_FILE,
+    *,
+    latest_folder_only: bool = True,
 ) -> None:
     joined_folders = 0
 
@@ -91,8 +94,12 @@ def join_categories(
         print(f"CATEGORIA: {categoria}")
         print(f"{'=' * 50}")
 
-        for folder in sorted(categoria_path.iterdir()):
-            if folder.is_dir() and join_folder(folder, output_file):
+        folders = list(iter_category_folders(categoria_path, latest_only=latest_folder_only))
+        if latest_folder_only and folders:
+            print(f"Carpeta de entrega (mas reciente): {folders[0].name}")
+
+        for folder in folders:
+            if join_folder(folder, output_file):
                 joined_folders += 1
 
     print(f"\nUnion terminada. Carpetas procesadas: {joined_folders}")

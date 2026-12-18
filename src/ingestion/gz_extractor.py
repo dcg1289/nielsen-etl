@@ -6,6 +6,8 @@ import gzip
 import shutil
 from pathlib import Path
 
+from src.ddm_folders import iter_category_folders
+
 RENAME_RULES = {
     "aggregated_data": "data.txt",
     "characteristics": "charact.txt",
@@ -59,7 +61,12 @@ def process_folder(folder_path: Path) -> None:
             print(f"  [ERROR] {gz_file.name}: {exc}")
 
 
-def extract_categories(base_path: Path, categories: list[str]) -> None:
+def extract_categories(
+    base_path: Path,
+    categories: list[str],
+    *,
+    latest_folder_only: bool = True,
+) -> None:
     for categoria in categories:
         categoria_path = base_path / categoria
 
@@ -71,8 +78,11 @@ def extract_categories(base_path: Path, categories: list[str]) -> None:
         print(f"CATEGORIA: {categoria}")
         print(f"{'=' * 50}")
 
-        for folder in sorted(categoria_path.iterdir()):
-            if folder.is_dir():
-                process_folder(folder)
+        folders = list(iter_category_folders(categoria_path, latest_only=latest_folder_only))
+        if latest_folder_only and folders:
+            print(f"Carpeta de entrega (mas reciente): {folders[0].name}")
+
+        for folder in folders:
+            process_folder(folder)
 
     print("\nProceso terminado.")
