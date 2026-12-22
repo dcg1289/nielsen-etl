@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import csv
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
 
 from src.ddm_folders import iter_category_folders
+from src.settings import load_settings
 from src.transformation.period_subset import (
     DEFAULT_INPUT_FILE as SUBSET_SOURCE_FILE,
     catalog_output_file,
@@ -203,6 +205,44 @@ def _build_rt_product_sql(folder_path: Path, products: str) -> tuple[str, str]:
     return product_map, product_join
 
 
+def _jugos_prod_ldesc_sql(table_alias: str = "d") -> str:
+    prefix = f"{table_alias}."
+    parts = [
+        f"coalesce(trim(cast({prefix}CSTM_309849 AS VARCHAR)), '')",
+        f"coalesce(trim(cast({prefix}INP_57030 AS VARCHAR)), '')",
+        f"coalesce(trim(cast({prefix}CSTM_305562 AS VARCHAR)), '')",
+        f"concat(coalesce(trim(cast({prefix}INP_57051 AS VARCHAR)), ''), 'ml')",
+        f"coalesce(trim(cast({prefix}INP_56997 AS VARCHAR)), '')",
+        f"coalesce(trim(cast({prefix}INP_56988 AS VARCHAR)), '')",
+        "'REGULAR'",
+        "'INDIVIDUAL'",
+    ]
+    return f"concat_ws('_', {', '.join(parts)})"
+
+
+def _build_jugos_rt_product_sql(products: str) -> tuple[str, str]:
+    prod_ldesc = _jugos_prod_ldesc_sql("d")
+    product_map = f"""
+    product_map AS (
+        SELECT
+            d.product_id,
+            {prod_ldesc} AS prod_ldesc,
+            min(cast(p.ID_PRODUCT AS VARCHAR)) AS ID_PRODUCT
+        FROM source_data AS d
+        LEFT JOIN read_csv('{products}', header = true, encoding = 'latin-1') AS p
+            ON trim(cast(p.PROD_LDESC AS VARCHAR)) = trim({prod_ldesc})
+        GROUP BY d.product_id, {prod_ldesc}
+    )
+    """
+
+    product_join = f"""
+    LEFT JOIN product_map AS products
+        ON d.product_id = products.product_id
+       AND trim(products.prod_ldesc) = trim({_jugos_prod_ldesc_sql("d")})
+    """
+    return product_map, product_join
+
+
 def _sql_string_list(values: list[str]) -> str:
     return ", ".join(f"'{value.replace(chr(39), chr(39) * 2)}'" for value in values)
 
@@ -288,10 +328,131 @@ def _build_controlled_label_cte() -> str:
     """
 
 
+@dataclass(frozen=True)
+class JoinedSourceSpec:
+    path: Path
+    period_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class CatalogJobPaths:
+    input_path: Path
+    output_path: Path
+    year: int | None
+    month: int | None
+    period_ids: tuple[str, ...] = ()
+    joined_sources: tuple[JoinedSourceSpec, ...] = ()
+
+
+def _parse_joined_sources(
+    folder_path: Path,
+    raw_sources: list,
+    default_period_ids: tuple[str, ...],
+    joined_file: str,
+) -> tuple[JoinedSourceSpec, ...]:
+    if not raw_sources:
+        joined_path = folder_path / joined_file
+        return (JoinedSourceSpec(path=joined_path, period_ids=default_period_ids),)
+
+    specs: list[JoinedSourceSpec] = []
+    for entry in raw_sources:
+        if isinstance(entry, str):
+            specs.append(
+                JoinedSourceSpec(
+                    path=(folder_path / entry).resolve(),
+                    period_ids=default_period_ids,
+                )
+            )
+            continue
+        if not isinstance(entry, dict):
+            continue
+        relative_path = entry.get("path")
+        if not relative_path:
+            continue
+        entry_period_ids = tuple(entry.get("period_ids", default_period_ids))
+        specs.append(
+            JoinedSourceSpec(
+                path=(folder_path / str(relative_path)).resolve(),
+                period_ids=entry_period_ids,
+            )
+        )
+    return tuple(specs)
+
+
+def _load_period_calendar(periods_file: Path) -> dict[str, tuple[int, int]]:
+    calendar: dict[str, tuple[int, int]] = {}
+    with periods_file.open(encoding="latin-1", newline="") as handle:
+        reader = csv.DictReader(handle)
+        for row in reader:
+            period_id = row.get("ID_P")
+            year = row.get("YEAR")
+            month = row.get("MONTH")
+            if not period_id or year is None or month is None:
+                continue
+            calendar[period_id] = (int(year), int(month))
+    return calendar
+
+
+def _source_period_filter_sql(
+    period_ids: tuple[str, ...],
+    calendar: dict[str, tuple[int, int]],
+) -> str:
+    clauses: list[str] = []
+    for period_id in period_ids:
+        year_month = calendar.get(period_id)
+        if year_month is None:
+            continue
+        year, month = year_month
+        clauses.append(
+            "("
+            f"EXTRACT(YEAR FROM TRY_CAST(period_ending_datetime AS DATE)) = {year} "
+            f"AND EXTRACT(MONTH FROM TRY_CAST(period_ending_datetime AS DATE)) = {month}"
+            ")"
+        )
+    if not clauses:
+        return ""
+    return "WHERE " + " OR ".join(clauses)
+
+
+def _get_jugos_rt_folder_config(folder_path: Path) -> dict | None:
+    settings = load_settings()
+    jugos_rt = settings.get("transformation", {}).get("catalog", {}).get("jugos_rt", {})
+    folder_periods = jugos_rt.get("folder_periods", {})
+    config = folder_periods.get(folder_path.name)
+    return config if isinstance(config, dict) else None
+
+
 def _resolve_catalog_paths(
     folder_path: Path,
+    category: str = "",
     joined_file: str = SUBSET_SOURCE_FILE,
-) -> tuple[Path, Path, int, int] | None:
+) -> CatalogJobPaths | None:
+    jugos_cfg = _get_jugos_rt_folder_config(folder_path) if category.upper() == "JUGOS_RT" else None
+    period_ids = tuple(jugos_cfg.get("period_ids", [])) if jugos_cfg else ()
+
+    if period_ids:
+        raw_sources = jugos_cfg.get("joined_sources") if jugos_cfg else []
+        joined_sources = _parse_joined_sources(
+            folder_path,
+            raw_sources,
+            period_ids,
+            joined_file,
+        )
+        if not joined_sources or not all(spec.path.exists() for spec in joined_sources):
+            return None
+
+        joined_path = joined_sources[0].path
+        output_name = jugos_cfg.get("catalog_output") if jugos_cfg else None
+        output_path = folder_path / (output_name or "joined_catalog.txt")
+        return CatalogJobPaths(
+            input_path=joined_path,
+            output_path=output_path,
+            year=None,
+            month=None,
+            period_ids=period_ids,
+            joined_sources=joined_sources,
+        )
+
     joined_path = folder_path / joined_file
     if not joined_path.exists():
         return None
@@ -306,7 +467,50 @@ def _resolve_catalog_paths(
     if not subset_path.exists():
         return None
 
-    return subset_path, folder_path / catalog_output_file(year, month), year, month
+    return CatalogJobPaths(
+        input_path=subset_path,
+        output_path=folder_path / catalog_output_file(year, month),
+        year=year,
+        month=month,
+    )
+
+
+def _period_ids_filter_sql(period_ids: tuple[str, ...]) -> str:
+    if not period_ids:
+        return ""
+    listed = _sql_string_list(list(period_ids))
+    return f"AND cast(ID_P AS VARCHAR) IN ({listed})"
+
+
+def _build_source_data_sql(
+    joined_sources: tuple[JoinedSourceSpec, ...],
+    periods_file: Path,
+) -> str:
+    calendar = _load_period_calendar(periods_file)
+    union_parts: list[str] = []
+    for spec in joined_sources:
+        source = _posix(spec.path)
+        period_filter = _source_period_filter_sql(spec.period_ids, calendar)
+        union_parts.append(
+            f"""
+                SELECT *
+                FROM read_csv('{source}', header = true, delim = '|', auto_detect = true)
+                {period_filter}
+            """
+        )
+    if len(union_parts) == 1:
+        return union_parts[0]
+    return "\nUNION ALL\n".join(union_parts)
+
+
+def _jugos_rt_catalog_copy_select() -> str:
+    return """
+        SELECT
+            catalog_joined.* EXCLUDE (product_id, market_id),
+            cast(catalog_joined.product_id AS VARCHAR) AS product_id,
+            cast(catalog_joined.market_id AS VARCHAR) AS market_id
+        FROM catalog_joined
+    """
 
 
 def catalog_join_folder(
@@ -319,12 +523,20 @@ def catalog_join_folder(
     period_offset: int = 5800,
     hierarchy_level_names: list[str] | None = None,
 ) -> tuple[int, int] | None:
-    resolved_paths = _resolve_catalog_paths(folder_path)
-    if resolved_paths is None:
-        print(f"  [SKIP] No existe subset para el ultimo periodo en {folder_path}")
+    resolved = _resolve_catalog_paths(folder_path, category=category)
+    if resolved is None:
+        print(f"  [SKIP] No existe entrada de catalogo en {folder_path}")
         return None
 
-    input_path, output_path, year, month = resolved_paths
+    input_path = resolved.input_path
+    output_path = resolved.output_path
+    year = resolved.year
+    month = resolved.month
+    period_ids = resolved.period_ids
+    period_ids_sql = _period_ids_filter_sql(period_ids)
+    joined_sources = resolved.joined_sources or (
+        JoinedSourceSpec(path=input_path, period_ids=period_ids),
+    )
 
     products_file, periods_file, markets_file = _catalog_files(catalog_path, is_st)
     for catalog_file in (products_file, periods_file, markets_file):
@@ -332,16 +544,21 @@ def catalog_join_folder(
             print(f"  [SKIP] No existe catalogo: {catalog_file}")
             return None
 
-    source = _posix(input_path)
     output = _posix(output_path)
     products = _posix(products_file)
     periods = _posix(periods_file)
     markets = _posix(markets_file)
+    source_data_sql = _build_source_data_sql(joined_sources, periods_file)
+    source = _posix(input_path)
 
     if is_st:
         product_cte = ""
         product_join = ST_PRODUCT_JOIN.format(products=products)
         id_product_expr = "coalesce(cast(products.ID_PRODUCT AS VARCHAR), 'NEW')"
+    elif category.upper() == "JUGOS_RT":
+        product_cte, product_join = _build_jugos_rt_product_sql(products)
+        product_cte = product_cte + ","
+        id_product_expr = "coalesce(products.ID_PRODUCT, 'NEW')"
     else:
         product_cte, product_join = _build_rt_product_sql(folder_path, products)
         product_cte = product_cte + ","
@@ -401,11 +618,28 @@ def catalog_join_folder(
             final_id_product_expr = catalog_id_product_expr
 
         print(f"\nAplicando catalogos en: {folder_path}")
-        print(f"  Periodo seleccionado: {year}-{month:02d}")
-        print(f"  Entrada: {input_path.name}")
+        if period_ids:
+            print(f"  Periodos ID_P: {', '.join(period_ids)}")
+        else:
+            print(f"  Periodo seleccionado: {year}-{month:02d}")
+        if len(joined_sources) > 1:
+            print(
+                "  Entradas: "
+                + ", ".join(
+                    f"{spec.path.parent.name}/{spec.path.name}"
+                    for spec in joined_sources
+                )
+            )
+        else:
+            print(f"  Entrada: {input_path.name}")
         if is_st_upc:
             print(f"  Filtro: hierarchy_level_name = {ST_UPC_LEVEL}")
         elif is_jugos:
+            if category.upper() == "JUGOS_RT":
+                print(
+                    "  Product join: PRODUCTS.PROD_LDESC = "
+                    "CSTM_309849_INP_57030_CSTM_305562_INP_57051ml_INP_56997_INP_56988_REGULAR_INDIVIDUAL"
+                )
             print(f"  Filtro 1: hierarchy_level_name = {JUGOS_PESO_LEVEL} (todos los {JUGOS_CONTROLLED_LABEL_CORP_COLUMN})")
             print(
                 f"  Filtro 2: hierarchy_level_name = {JUGOS_FABRICANTE_LEVEL} "
@@ -425,8 +659,7 @@ def catalog_join_folder(
             f"""
             CREATE OR REPLACE TEMP TABLE catalog_joined AS
             WITH source_data AS (
-                SELECT *
-                FROM read_csv('{source}', header = true, delim = '|', auto_detect = true)
+                {source_data_sql}
             ),
             {controlled_label_cte}
             {product_cte}
@@ -446,6 +679,7 @@ def catalog_join_folder(
             FROM enriched
             WHERE ({hierarchy_where_sql})
               AND {DOL_POSITIVE_FILTER}
+              {period_ids_sql}
             """
         )
 
@@ -457,8 +691,13 @@ def catalog_join_folder(
             "SELECT count(*) FROM catalog_joined WHERE ID_PRODUCT = 'NEW'"
         ).fetchone()[0]
 
+        copy_query = (
+            _jugos_rt_catalog_copy_select()
+            if category.upper() == "JUGOS_RT"
+            else "SELECT * FROM catalog_joined"
+        )
         connection.execute(
-            f"COPY catalog_joined TO '{output}' (HEADER, DELIMITER '|')"
+            f"COPY ({copy_query}) TO '{output}' (HEADER, DELIMITER '|')"
         )
     finally:
         connection.close()

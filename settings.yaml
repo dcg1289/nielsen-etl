@@ -32,6 +32,20 @@ transformation:
     hierarchy_level_names:
       - SEGMENTO I
       - PRESENTACION REGULAR
+    jugos_rt:
+      folder_periods:
+        "2026_11":
+          catalog_output: joined_2026_11_catalog.txt
+          period_ids:
+            - P183
+            - P184
+          joined_sources:
+            - path: joined.txt
+              period_ids:
+                - P183
+            - path: ../2026_12/joined.txt
+              period_ids:
+                - P184
   fact_export:
     categories:
       - CSD_RT
